@@ -321,6 +321,9 @@ token = mint_start_token(os.environ["AELIOS_SPARK_START_SECRET"])
 **Wiring the widget.** Give `configure()` a `startToken` function (see
 [Widget config](#widget-config)). The widget calls it before every
 `/start` attempt, including retries, because each token works only once.
+If the function throws or takes longer than 10 seconds, or the server
+answers `401`/`403`, the widget stops and shows a connection error rather
+than retrying; handle transient failures inside your own function.
 
 ### Session caps
 
@@ -330,11 +333,12 @@ unbounded bill, so the server also limits:
 - **concurrent sessions** (`AELIOS_SPARK_MAX_CONCURRENT_SESSIONS`, default
   10): further starts get `429 Too Many Requests` until a session ends;
 - **starts per client IP** (`AELIOS_SPARK_MAX_STARTS_PER_IP_PER_MINUTE`,
-  default 5): only accepted starts count, so a widget retrying against a
-  full server does not lock its own visitor out.
+  default 5): only starts that produce a session count, so a widget
+  retrying against a full server or a Daily outage does not lock its own
+  visitor out.
 
-A `429` carries a `Retry-After` header, and the widget keeps retrying for
-up to five minutes. Behind a reverse proxy, every request appears to come
+A `429` carries a `Retry-After` header; the widget waits that long between
+retries, for up to five minutes in total. Behind a reverse proxy, every request appears to come
 from the proxy's IP unless uvicorn trusts its `X-Forwarded-For` header
 (uvicorn's `FORWARDED_ALLOW_IPS` setting); otherwise the per-IP cap acts as
 a global one.
@@ -346,6 +350,10 @@ in the request body. Those would be applied with your Daily key, so a
 caller could otherwise set the room's lifetime, turn on recording, or
 change meeting-token rights. The server creates every room and token to
 expire shortly after `MAXIMUM_SESSION_DURATION_MINUTES`.
+
+The bot joins with an owner token; the browser gets a separate token
+**without** owner rights, so a visitor can't eject the bot or change the
+room's settings.
 
 ## Where the data flows
 

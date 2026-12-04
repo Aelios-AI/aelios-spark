@@ -101,6 +101,9 @@ export interface TransportEvents {
     onGuideCursor?: (hint: { x: number; y: number; label: string }) => void;
 }
 
+/** ``/start`` refused the session outright (401/403); retrying won't help. */
+class StartRefusedError extends Error {}
+
 /**
  * Voice transport: Daily WebRTC + RTVI data channel.
  *
@@ -153,12 +156,25 @@ export class InAppTransport implements IInAppTransport {
     /**
      * Headers for one ``/start`` attempt. A start token is single-use, so
      * the host's provider is asked for a fresh one on every attempt rather
-     * than once per connect.
+     * than once per connect. The provider gets its own time limit, so a
+     * hung token endpoint cannot stall the connect forever.
      */
-    private async startHeaders(): Promise<Record<string, string>> {
+    private async startHeaders(timeoutMs: number): Promise<Record<string, string>> {
         const headers: Record<string, string> = { "Content-Type": "application/json" };
         if (this.startToken) {
-            headers.Authorization = `Bearer ${await this.startToken()}`;
+            let timer: number | undefined;
+            const timeout = new Promise<never>((_, reject) => {
+                timer = window.setTimeout(
+                    () => reject(new Error("startToken() timed out")),
+                    timeoutMs,
+                );
+            });
+            try {
+                const token = await Promise.race([this.startToken(), timeout]);
+                headers.Authorization = `Bearer ${token}`;
+            } finally {
+                window.clearTimeout(timer);
+            }
         }
         return headers;
     }
@@ -427,9 +443,11 @@ export class InAppTransport implements IInAppTransport {
         // (cold start) and respond with a transient error meaning "not
         // ready yet, try again shortly". We poll for up to 5 minutes,
         // with a 10s per-request timeout and a 2s pause between attempts.
-        // Any error short of the total cap is treated as retryable —
-        // for a public-facing widget the user's network is as often the
-        // culprit as the backend. After 5 minutes we surface a hard
+        // Network errors and non-OK responses are retried (a 429 after
+        // its Retry-After) — for a public-facing widget the user's
+        // network is as often the culprit as the backend. Exceptions:
+        // 401/403 (start token or origin refused) and a failing
+        // startToken() provider stop at once. After 5 minutes we surface a hard
         // connection error and stop. Note: this polling is ONLY for the
         // voice-agent /start; the upstream /in-app/widget/session
         // call is one-shot — if that fails it's a config/auth error,
@@ -453,17 +471,32 @@ export class InAppTransport implements IInAppTransport {
                     throw err;
                 }
 
+                // Fetched before the request timer starts, so a slow token
+                // endpoint can't push the request into an abort that the
+                // server would still act on (a second, orphaned session).
+                // The host's provider owns its retries: if it fails, more
+                // polling would only hammer the host's backend.
+                let headers: Record<string, string>;
+                try {
+                    headers = await this.startHeaders(REQUEST_TIMEOUT_MS);
+                } catch (err) {
+                    this.events.onError?.("Could not get a start token for the voice agent");
+                    throw err;
+                }
+                if (this.endRequested) throw new Error("connect cancelled");
+
                 const controller = new AbortController();
                 this.pollAbortController = controller;
                 const timeoutId = window.setTimeout(
                     () => controller.abort(),
                     REQUEST_TIMEOUT_MS,
                 );
+                let retryDelayMs = POLL_INTERVAL_MS;
 
                 try {
                     const response = await fetch(this.voiceAgentUrl, {
                         method: "POST",
-                        headers: await this.startHeaders(),
+                        headers,
                         body: JSON.stringify({
                             createDailyRoom: true,
                             body: {
@@ -479,7 +512,16 @@ export class InAppTransport implements IInAppTransport {
                     this.pollAbortController = null;
 
                     if (this.endRequested) throw new Error("connect cancelled");
+                    // 401/403: the start token or this site's origin was
+                    // refused. Retrying cannot fix that, so stop here.
+                    if (response.status === 401 || response.status === 403) {
+                        throw new StartRefusedError(
+                            `Voice agent refused the session (${response.status})`,
+                        );
+                    }
                     if (!response.ok) {
+                        const retryAfter = Number(response.headers.get("Retry-After"));
+                        if (retryAfter > 0) retryDelayMs = retryAfter * 1000;
                         throw new Error(`voice-agent error ${response.status}`);
                     }
                     payload = await response.json();
@@ -488,6 +530,10 @@ export class InAppTransport implements IInAppTransport {
                     window.clearTimeout(timeoutId);
                     this.pollAbortController = null;
                     if (this.endRequested) throw err;
+                    if (err instanceof StartRefusedError) {
+                        this.events.onError?.(err.message);
+                        throw err;
+                    }
                     console.log(
                         "[AeliosSpark] voice agent unavailable, retrying...",
                         err,
@@ -496,7 +542,7 @@ export class InAppTransport implements IInAppTransport {
                     // sit on a 2s timer after the user clicks End.
                     await new Promise<void>((resolve) => {
                         this.pollSleepWake = resolve;
-                        this.pollSleepTimer = setTimeout(resolve, POLL_INTERVAL_MS);
+                        this.pollSleepTimer = setTimeout(resolve, retryDelayMs);
                     });
                     this.pollSleepTimer = null;
                     this.pollSleepWake = null;
