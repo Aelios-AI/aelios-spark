@@ -122,6 +122,23 @@ def _int_env(name: str, default: int) -> int:
 ALLOWED_ORIGINS = _allowed_origins()
 
 
+async def _mint_visitor_token(
+    session: aiohttp.ClientSession, room_url: str, expiry_seconds: float
+) -> str:
+    """Meeting token for the widget. ``configure()`` mints the bot's token
+    with owner rights; a visitor holding that one could eject the bot or
+    change the room's settings, so the browser gets its own non-owner
+    token."""
+    from pipecat.transports.daily.utils import DailyRESTHelper
+
+    helper = DailyRESTHelper(
+        daily_api_key=os.getenv("DAILY_API_KEY", ""),
+        daily_api_url=os.getenv("DAILY_API_URL", "https://api.daily.co/v1"),
+        aiohttp_session=session,
+    )
+    return await helper.get_token(room_url, expiry_seconds, owner=False)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.session = aiohttp.ClientSession()
@@ -158,6 +175,9 @@ def create_server_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        # Browsers hide non-safelisted response headers from cross-origin
+        # JavaScript; the widget needs Retry-After to pace its retries.
+        expose_headers=["Retry-After"],
     )
 
     @app.post("/start")
@@ -217,8 +237,9 @@ def create_server_app() -> FastAPI:
                 )
 
         # Reserve the slot before the first ``await`` so parallel requests
-        # see each other in the concurrency count.
-        limiter.record_start(client_ip)
+        # see each other in both caps. A start that then fails is taken
+        # back out of the per-IP window below.
+        started_at = limiter.record_start(client_ip)
         app.state.pending_starts += 1
         try:
             try:
@@ -252,16 +273,19 @@ def create_server_app() -> FastAPI:
                     MAXIMUM_SESSION_DURATION_MINUTES + DAILY_ROOM_GRACE_MINUTES
                 ) / 60
                 async with aiohttp.ClientSession() as session:
-                    room_url, token = await configure(
+                    room_url, bot_token = await configure(
                         session,
                         room_exp_duration=lifetime_hours,
                         token_exp_duration=lifetime_hours,
                     )
+                    visitor_token = await _mint_visitor_token(
+                        session, room_url, lifetime_hours * 3600
+                    )
 
-                runner_args = DailyRunnerArguments(room_url=room_url, token=token, body=body)
+                runner_args = DailyRunnerArguments(room_url=room_url, token=bot_token, body=body)
                 result = {
                     "dailyRoom": room_url,
-                    "dailyToken": token,
+                    "dailyToken": visitor_token,
                     "sessionId": body["session_uuid"],
                 }
             else:
@@ -290,6 +314,7 @@ def create_server_app() -> FastAPI:
 
         except Exception as e:
             logger.error(f"Error starting call: {e}")
+            limiter.forget_start(client_ip, started_at)
             return JSONResponse(content={"error": str(e)}, status_code=500)
         finally:
             app.state.pending_starts -= 1

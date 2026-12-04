@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 
+import aiohttp
 import httpx
 import pytest
 
@@ -22,10 +23,16 @@ SECRET = "endpoint-test-secret"
 class FakeDaily:
     def __init__(self) -> None:
         self.calls: list[dict] = []
+        self.failing = False
 
     async def configure(self, session, **kwargs):
+        if self.failing:
+            raise RuntimeError("Daily API unavailable")
         self.calls.append(kwargs)
-        return f"https://example.daily.co/room-{len(self.calls)}", "meeting-token"
+        return f"https://example.daily.co/room-{len(self.calls)}", "bot-owner-token"
+
+    async def visitor_token(self, session, room_url, expiry_seconds):
+        return "visitor-token"
 
 
 class FakeBot:
@@ -45,6 +52,7 @@ class FakeBot:
 def daily(monkeypatch):
     fake = FakeDaily()
     monkeypatch.setattr("pipecat.runner.daily.configure", fake.configure)
+    monkeypatch.setattr(server, "_mint_visitor_token", fake.visitor_token)
     monkeypatch.setenv("DAILY_API_KEY", "daily-test-not-real")
     return fake
 
@@ -96,7 +104,33 @@ async def test_open_mode_starts_a_session(make_client, daily):
 
     assert response.status_code == 200
     assert response.json()["dailyRoom"] == "https://example.daily.co/room-1"
+    # The browser gets its own non-owner token, never the bot's owner token.
+    assert response.json()["dailyToken"] == "visitor-token"
     assert len(daily.calls) == 1
+
+
+async def test_failed_starts_do_not_use_up_the_per_ip_allowance(make_client, daily):
+    async with make_client(AELIOS_SPARK_MAX_STARTS_PER_IP_PER_MINUTE="1") as client:
+        daily.failing = True
+        failed = await client.post("/start", json=start_body())
+        daily.failing = False
+        retried = await client.post("/start", json=start_body())
+
+    assert failed.status_code == 500
+    assert retried.status_code == 200
+
+
+async def test_retry_after_is_readable_by_the_widget(make_client):
+    async with make_client(
+        AELIOS_SPARK_ALLOWED_ORIGINS="https://app.example.com",
+        AELIOS_SPARK_MAX_STARTS_PER_IP_PER_MINUTE="1",
+    ) as client:
+        headers = {"Origin": "https://app.example.com"}
+        await client.post("/start", json=start_body(), headers=headers)
+        limited = await client.post("/start", json=start_body(), headers=headers)
+
+    assert limited.status_code == 429
+    assert "retry-after" in limited.headers["Access-Control-Expose-Headers"].lower()
 
 
 async def test_caller_supplied_daily_properties_are_ignored(make_client, daily):
@@ -229,3 +263,20 @@ async def test_finished_sessions_are_removed_from_tracking(make_client, fake_bot
             await asyncio.sleep(0.01)
 
     assert app.state.session_tasks == set()
+
+
+async def test_visitor_token_is_minted_without_owner_rights(monkeypatch):
+    seen = {}
+
+    async def fake_get_token(
+        self, room_url, expiry_time=3600, eject_at_token_exp=False, owner=True, params=None
+    ):
+        seen.update(room_url=room_url, owner=owner)
+        return "token"
+
+    monkeypatch.setattr("pipecat.transports.daily.utils.DailyRESTHelper.get_token", fake_get_token)
+    async with aiohttp.ClientSession() as session:
+        token = await server._mint_visitor_token(session, "https://x.daily.co/room", 60)
+
+    assert token == "token"
+    assert seen == {"room_url": "https://x.daily.co/room", "owner": False}

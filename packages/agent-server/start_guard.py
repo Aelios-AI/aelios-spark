@@ -98,16 +98,20 @@ class StartTokenVerifier:
         logs; callers should not echo it to the client."""
         current = time.time() if now is None else now
         parts = token.split(".")
-        if len(parts) != 4 or parts[0] != TOKEN_VERSION:
+        # isascii(): hmac.compare_digest raises on non-ASCII str, and header
+        # values arrive latin-1 decoded, so any byte is possible here.
+        if (
+            not token.isascii()
+            or len(parts) != 4
+            or parts[0] != TOKEN_VERSION
+            or not parts[1].isdigit()
+        ):
             return "malformed token"
         version, expiry_raw, nonce, signature = parts
         expected = _sign(self._secret, f"{version}.{expiry_raw}.{nonce}")
         if not hmac.compare_digest(expected, signature):
             return "bad signature"
-        try:
-            expiry = int(expiry_raw)
-        except ValueError:
-            return "malformed expiry"
+        expiry = int(expiry_raw)
         if expiry <= current:
             return "expired"
         if expiry - current > MAX_TOKEN_TTL_SECONDS:
@@ -160,13 +164,25 @@ class SessionLimiter:
                 return "per_ip"
         return None
 
-    def record_start(self, client_ip: str, now: Optional[float] = None) -> None:
+    def record_start(self, client_ip: str, now: Optional[float] = None) -> float:
+        """Count a start against ``client_ip``'s window. Returns its
+        timestamp, for ``forget_start`` if the start then fails."""
         current = time.monotonic() if now is None else now
+        if self.max_starts_per_ip <= 0:
+            return current
         if len(self._starts) >= _SWEEP_THRESHOLD:
             self._sweep(current)
         starts = self._recent_starts(client_ip, current)
         starts.append(current)
         self._starts[client_ip] = starts
+        return current
+
+    def forget_start(self, client_ip: str, started_at: float) -> None:
+        """Take back a recorded start that did not produce a session, so a
+        backend outage does not use up the visitor's allowance."""
+        starts = self._starts.get(client_ip)
+        if starts and started_at in starts:
+            starts.remove(started_at)
 
     def retry_after_seconds(self, client_ip: str, now: Optional[float] = None) -> int:
         """Seconds until the oldest start in this IP's window ages out."""

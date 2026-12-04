@@ -53,7 +53,12 @@ def test_token_expiring_too_far_ahead_is_rejected():
     assert StartTokenVerifier(SECRET).verify(token, now=NOW) == "expiry too far in the future"
 
 
-@pytest.mark.parametrize("token", ["", "abc", "v1.1.2", "v2.1.2.3", "v1.x.y.z.w"])
+@pytest.mark.parametrize(
+    "token",
+    # "\xe9": header values are latin-1 decoded, and compare_digest raises
+    # on non-ASCII str, so this must be rejected before the comparison.
+    ["", "abc", "v1.1.2", "v2.1.2.3", "v1.x.y.z.w", "v1.soon.n.sig", "v1.1.n.\xe9"],
+)
 def test_malformed_tokens_are_rejected(token):
     assert StartTokenVerifier(SECRET).verify(token, now=NOW) == "malformed token"
 
@@ -96,6 +101,14 @@ def test_per_ip_cap_counts_only_recorded_starts_within_the_window():
     assert limiter.check("2.2.2.2", active_sessions=0, now=20) is None
     assert limiter.retry_after_seconds("1.1.1.1", now=20) == 41
     assert limiter.check("1.1.1.1", active_sessions=0, now=61) is None
+
+
+def test_forgotten_start_frees_its_place_in_the_window():
+    limiter = SessionLimiter(max_concurrent=0, max_starts_per_ip=1, window_seconds=60)
+    started_at = limiter.record_start("1.1.1.1", now=0)
+    limiter.forget_start("1.1.1.1", started_at)
+
+    assert limiter.check("1.1.1.1", active_sessions=0, now=1) is None
 
 
 def test_zero_disables_both_caps():
