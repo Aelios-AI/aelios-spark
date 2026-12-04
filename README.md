@@ -97,6 +97,12 @@ Open the example, click the launcher, and talk to your tasks app. Try
 Full step-by-step with troubleshooting in
 [`docs/quickstart.md`](docs/quickstart.md).
 
+> **Before you put the agent server on the internet**, read
+> [Securing the agent server](docs/configuration.md#securing-the-agent-server).
+> Out of the box `/start` is open, and every session it accepts runs on
+> your API keys. Set `AELIOS_SPARK_START_SECRET` so only your app can
+> start sessions.
+
 ---
 
 ## How it works

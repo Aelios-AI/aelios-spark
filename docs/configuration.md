@@ -22,6 +22,14 @@ AeliosSpark.configure({
     // Required: where your agent server is running.
     agentUrl: "https://agent.example.com/start",
 
+    // Required when the agent server sets AELIOS_SPARK_START_SECRET.
+    // Returns a fresh start token from your backend; called before every
+    // /start attempt. See "Securing the agent server" below.
+    startToken: async () => {
+        const res = await fetch("/api/aelios-spark/start-token", { method: "POST" });
+        return (await res.json()).token;
+    },
+
     branding: {
         position: "bottom-right",         // or "bottom-left"
         themeColors: {                    // overrides the default palette
@@ -221,8 +229,123 @@ sees them on every turn.
 | `DEEPGRAM_API_KEY` | yes | — | STT — Nova-3 covers all 37 widget languages |
 | `CARTESIA_API_KEY` | yes | — | Agent voice (TTS) |
 | `GOOGLE_API_KEY` | yes | — | Gemini for conversation-history summarisation |
-| `AELIOS_SPARK_ALLOWED_ORIGINS` | optional | `*` (open) | Comma-separated CORS allowlist for the widget's host domains |
+| `AELIOS_SPARK_ALLOWED_ORIGINS` | optional | `*` (open) | Comma-separated allowlist of the widget's host origins, enforced by CORS and by a server-side check |
+| `AELIOS_SPARK_START_SECRET` | recommended in production | unset (open) | Shared secret for start tokens; when set, `/start` requires one (see below) |
+| `AELIOS_SPARK_MAX_CONCURRENT_SESSIONS` | optional | `10` | Sessions running at once; `0` disables the cap |
+| `AELIOS_SPARK_MAX_STARTS_PER_IP_PER_MINUTE` | optional | `5` | Accepted starts per client IP per minute; `0` disables the cap |
 | `AELIOS_SPARK_CONFIG` | optional | `./aelios-spark.config.yaml` | Override config file path |
+
+## Securing the agent server
+
+Every session that `/start` accepts creates a Daily room and runs speech
+recognition, the LLM and speech synthesis on **your** API keys. So before
+the agent server is reachable from the internet, decide who is allowed to
+start sessions.
+
+### Why the origin allowlist is not enough
+
+`AELIOS_SPARK_ALLOWED_ORIGINS` tells *browsers* which websites may use the
+server. That keeps other websites from embedding your agent, and the
+server also refuses browser requests from unlisted origins itself. But the
+`Origin` header is only trustworthy when a browser sends it: a script,
+`curl`, or any HTTP library can send whatever `Origin` it likes, or none,
+and call `/start` directly. Treat the allowlist as protection against
+other websites, not as authentication.
+
+### Start tokens: proving a request came through your app
+
+Set a secret on the agent server:
+
+```bash
+# packages/agent-server/.env
+AELIOS_SPARK_START_SECRET=<long random string>
+# e.g. python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+From then on `/start` only accepts requests carrying a **start token**: a
+short string signed with that secret. Your own backend, which knows the
+secret, mints a token whenever the widget asks for one; the widget sends
+it in an `Authorization: Bearer` header. Nobody without the secret can
+produce a valid token, and the secret never leaves your servers.
+
+Each token
+
+- **expires** quickly (60 seconds by default, never more than 15 minutes),
+- works **once** (the server remembers used tokens until they expire), and
+- can't be altered: the signature covers its expiry and its random id.
+
+The flow looks like this:
+
+```
+Browser (widget) ──1. POST /api/aelios-spark/start-token──▶ Your backend
+                 ◀──────────── { token } ────────────────── (checks the visitor, signs with the secret)
+Browser (widget) ──2. POST /start + Authorization: Bearer <token>──▶ Agent server
+                                                                    (verifies signature, expiry, single use)
+```
+
+Because *your* backend decides when to hand out a token, it can apply
+whatever rules fit your app: only signed-in users, only certain plans, a
+per-account daily limit, and so on. If the token endpoint is public, tokens
+still prove the request came through your site, and the session caps below
+still apply.
+
+**Minting a token.** The format is
+`v1.<expiry unix seconds>.<random id>.<hex HMAC-SHA256 of "v1.<expiry>.<random id>">`.
+In Node.js:
+
+```js
+import crypto from "node:crypto";
+
+export function mintStartToken(secret, ttlSeconds = 60) {
+    const expiry = Math.floor(Date.now() / 1000) + ttlSeconds;
+    const nonce = crypto.randomBytes(16).toString("base64url");
+    const payload = `v1.${expiry}.${nonce}`;
+    const signature = crypto.createHmac("sha256", secret).update(payload).digest("hex");
+    return `${payload}.${signature}`;
+}
+
+// e.g. with Express, behind your own login check:
+app.post("/api/aelios-spark/start-token", requireSignedInUser, (req, res) => {
+    res.json({ token: mintStartToken(process.env.AELIOS_SPARK_START_SECRET) });
+});
+```
+
+In Python, use the helper the agent server ships:
+
+```python
+from start_guard import mint_start_token
+
+token = mint_start_token(os.environ["AELIOS_SPARK_START_SECRET"])
+```
+
+**Wiring the widget.** Give `configure()` a `startToken` function (see
+[Widget config](#widget-config)). The widget calls it before every
+`/start` attempt, including retries, because each token works only once.
+
+### Session caps
+
+Even with tokens, a bug or a leaked token shouldn't be able to run up an
+unbounded bill, so the server also limits:
+
+- **concurrent sessions** (`AELIOS_SPARK_MAX_CONCURRENT_SESSIONS`, default
+  10): further starts get `429 Too Many Requests` until a session ends;
+- **starts per client IP** (`AELIOS_SPARK_MAX_STARTS_PER_IP_PER_MINUTE`,
+  default 5): only accepted starts count, so a widget retrying against a
+  full server does not lock its own visitor out.
+
+A `429` carries a `Retry-After` header, and the widget keeps retrying for
+up to five minutes. Behind a reverse proxy, every request appears to come
+from the proxy's IP unless uvicorn trusts its `X-Forwarded-For` header
+(uvicorn's `FORWARDED_ALLOW_IPS` setting); otherwise the per-IP cap acts as
+a global one.
+
+### Daily room settings are chosen by the server
+
+`/start` ignores `dailyRoomProperties` and `dailyMeetingTokenProperties`
+in the request body. Those would be applied with your Daily key, so a
+caller could otherwise set the room's lifetime, turn on recording, or
+change meeting-token rights. The server creates every room and token to
+expire shortly after `MAXIMUM_SESSION_DURATION_MINUTES`.
 
 ## Where the data flows
 
