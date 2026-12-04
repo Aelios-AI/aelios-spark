@@ -99,28 +99,37 @@ root. Two files matter:
   instructions, speech-keyword bias, turn-detection toggle (language
   and mode are NOT here — the visitor picks both at session start)
 - **`.env`** — provider API keys, optional `AELIOS_SPARK_ALLOWED_ORIGINS`,
-  tuning knobs
+  `AELIOS_SPARK_START_SECRET`, session caps, tuning knobs
 
 ## Auth
 
-The only auth surface is an Origin allowlist. Browsers send the
-`Origin` header automatically on cross-origin POSTs and respect the
-CORS allow-list this server hands back, so a widget embedded on an
-unlisted domain physically cannot reach `/start`. No tokens to
-coordinate.
+Every session `/start` accepts runs on your API keys, so the server
+checks three things before creating anything (see
+[`start_guard.py`](start_guard.py)):
+
+- **Origin allowlist** — browser requests from origins outside
+  `AELIOS_SPARK_ALLOWED_ORIGINS` are refused. This stops other websites,
+  but not scripts or `curl`, which can send any `Origin`.
+- **Start tokens** — with `AELIOS_SPARK_START_SECRET` set, `/start`
+  requires a short-lived, single-use token minted by your backend with
+  that secret (`start_guard.mint_start_token`, or the few lines of Node
+  in the docs). This is what keeps non-browser callers out.
+- **Session caps** — concurrent sessions and accepted starts per IP are
+  capped (`AELIOS_SPARK_MAX_CONCURRENT_SESSIONS`,
+  `AELIOS_SPARK_MAX_STARTS_PER_IP_PER_MINUTE`).
 
 ```bash
-# Localhost demo — allow anything (default)
-# AELIOS_SPARK_ALLOWED_ORIGINS unset → "*"
+# Localhost demo — open (default)
+# AELIOS_SPARK_ALLOWED_ORIGINS unset → "*", no start secret
 
 # Production
 AELIOS_SPARK_ALLOWED_ORIGINS=https://app.example.com,https://staging.example.com
+AELIOS_SPARK_START_SECRET=<long random string>
 ```
 
-For server-to-server use (curl, integration tests), there's no Origin
-header so CORS doesn't apply — anyone with network reach to the
-server can hit `/start`. If you're exposing the server publicly,
-front it with a reverse proxy that enforces additional auth.
+Full walkthrough, including how your backend mints tokens and how the
+widget sends them:
+[Securing the agent server](../../docs/configuration.md#securing-the-agent-server).
 
 ## Tests
 

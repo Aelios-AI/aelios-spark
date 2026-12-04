@@ -13,9 +13,11 @@
 const WIDGET_BUNDLE = "/aelios-spark-widget.js";
 const AGENT_URL = "http://localhost:3002/start";
 
-// Auth between widget and agent server is purely origin-based — the
-// agent server reads ``AELIOS_SPARK_ALLOWED_ORIGINS`` and the browser refuses
-// to talk to it from anywhere else. No tokens to coordinate here.
+// The example talks to a local agent server in open mode, so no start
+// token is configured here. A deployed app whose agent server sets
+// ``AELIOS_SPARK_START_SECRET`` passes ``startToken`` to
+// ``AeliosSpark.configure`` — see docs/configuration.md, "Securing the
+// agent server".
 
 export function embedAeliosSparkWidget(): void {
     const script = document.createElement("script");

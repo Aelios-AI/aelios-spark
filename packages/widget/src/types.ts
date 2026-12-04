@@ -47,6 +47,16 @@ export interface AeliosSparkToolDefinition {
 export interface AeliosSparkUserConfig {
     /** URL of the running AeliosSpark agent server (e.g. http://localhost:3002). */
     agentUrl: string;
+    /**
+     * Supplies a start token for the agent server's ``/start`` endpoint.
+     * Required when the server sets ``AELIOS_SPARK_START_SECRET``; leave it
+     * out for an open server. Called before every ``/start`` attempt
+     * (including retries), because each token is single-use and
+     * short-lived — typically it fetches one from your own backend, which
+     * mints it with the shared secret. The secret itself must never reach
+     * the browser. See docs/configuration.md.
+     */
+    startToken?: () => string | Promise<string>;
     branding?: {
         /** Pill anchor — bottom-right (default) or bottom-left. */
         position?: WidgetPosition;

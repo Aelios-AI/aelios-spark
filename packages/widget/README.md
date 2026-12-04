@@ -63,9 +63,11 @@ schema.
 | `data-auto-mount` | Defaults to `true`. Set `false` to call `AeliosSpark.mount()` yourself. |
 | `data-mock` | Set `true` for UI-only mode (no network, no agent). |
 
-Auth between widget and agent server is purely origin-based — set
-`AELIOS_SPARK_ALLOWED_ORIGINS` on the agent server to the domains hosting your
-widget, and the browser does the rest. No tokens to coordinate.
+Set `AELIOS_SPARK_ALLOWED_ORIGINS` on the agent server to the domains
+hosting your widget. If the server also sets `AELIOS_SPARK_START_SECRET`,
+pass a `startToken` function to `AeliosSpark.configure({...})` that fetches
+a fresh start token from your backend — see
+[Securing the agent server](../../docs/configuration.md#securing-the-agent-server).
 
 Anything you'd set via attributes can equivalently be set with
 `AeliosSpark.configure({...})` — see [`docs/configuration.md`](../../docs/configuration.md).

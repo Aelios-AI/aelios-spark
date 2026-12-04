@@ -2,11 +2,15 @@
 
 The widget POSTs to ``/start`` with a session id and the host-app's tool
 schema; this server provisions a Daily WebRTC room and kicks off the
-agent loop in-process. Auth is purely origin-based — set
-``AELIOS_SPARK_ALLOWED_ORIGINS`` to your host domains and the browser will
-refuse to talk to this server from anywhere else. No JWTs, no DB, no
-control-plane HTTP. All agent configuration (prompt, persona, knowledge
-base) comes from ``aelios-spark.config.yaml`` on this machine.
+agent loop in-process. No DB, no control-plane HTTP. All agent
+configuration (prompt, persona, knowledge base) comes from
+``aelios-spark.config.yaml`` on this machine.
+
+Every accepted ``/start`` spends the operator's API credits, so it is
+guarded before anything is created (see ``start_guard.py``): browser
+origins outside ``AELIOS_SPARK_ALLOWED_ORIGINS`` are refused, a signed
+start token is required when ``AELIOS_SPARK_START_SECRET`` is set, and
+concurrent sessions and starts per IP are capped.
 
 For production (autoscale, multi-tenant, hosted control plane), see
 the managed Aelios AI offering at https://aeliosai.com.
@@ -18,7 +22,6 @@ import os
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from typing import Optional
 
 import aiohttp
 import uvicorn
@@ -26,8 +29,11 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security.utils import get_authorization_scheme_param
 from loguru import logger
 from pipecat.runner.types import DailyRunnerArguments, RunnerArguments
+
+from start_guard import SessionLimiter, StartTokenVerifier, is_origin_allowed
 
 _bot_module = None
 
@@ -80,22 +86,46 @@ MAXIMUM_SESSION_DURATION_MINUTES = int(
     os.getenv("MAXIMUM_SESSION_DURATION_MINUTES", "100")
 )
 
-# Origin allowlist — the only auth surface between widget and agent
-# server. Browsers send ``Origin`` automatically on cross-origin POSTs
-# and respect the CORS allow-list the server hands back, so a widget
-# embedded on an unlisted domain physically cannot reach /start. No
-# tokens, no secrets to coordinate.
-#
-# Comma-separated list of origins (e.g. ``https://app.example.com``),
-# or ``*`` for open dev mode. Default is ``*`` so localhost just works;
-# set this explicitly in production.
-ALLOWED_ORIGINS = [
-    o.strip()
-    for o in os.getenv("AELIOS_SPARK_ALLOWED_ORIGINS", "*").split(",")
-    if o.strip()
-]
+# Daily rooms and meeting tokens outlive the longest allowed session by
+# this margin, then Daily expires them even if cleanup never ran.
+DAILY_ROOM_GRACE_MINUTES = 10
 
-_bot_task: Optional[asyncio.Task] = None
+
+def _allowed_origins() -> list[str]:
+    """Comma-separated allowlist; ``*`` (the default) is open dev mode."""
+    return [
+        o.strip()
+        for o in os.getenv("AELIOS_SPARK_ALLOWED_ORIGINS", "*").split(",")
+        if o.strip()
+    ]
+
+
+def _int_env(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning(f"{name}={raw!r} is not an integer; using default {default}")
+        return default
+
+
+async def _mint_visitor_token(
+    session: aiohttp.ClientSession, room_url: str, expiry_seconds: float
+) -> str:
+    """Meeting token for the widget. ``configure()`` mints the bot's token
+    with owner rights; a visitor holding that one could eject the bot or
+    change the room's settings, so the browser gets its own non-owner
+    token."""
+    from pipecat.transports.daily.utils import DailyRESTHelper
+
+    helper = DailyRESTHelper(
+        daily_api_key=os.getenv("DAILY_API_KEY", ""),
+        daily_api_url=os.getenv("DAILY_API_URL", "https://api.daily.co/v1"),
+        aiohttp_session=session,
+    )
+    return await helper.get_token(room_url, expiry_seconds, owner=False)
 
 
 @asynccontextmanager
@@ -106,14 +136,33 @@ async def lifespan(app: FastAPI):
 
 
 def create_server_app() -> FastAPI:
+    allowed_origins = _allowed_origins()
+    start_secret = os.getenv("AELIOS_SPARK_START_SECRET", "").strip()
+    token_verifier = StartTokenVerifier(start_secret) if start_secret else None
+    limiter = SessionLimiter(
+        max_concurrent=_int_env("AELIOS_SPARK_MAX_CONCURRENT_SESSIONS", 10),
+        max_starts_per_ip=_int_env("AELIOS_SPARK_MAX_STARTS_PER_IP_PER_MINUTE", 5),
+    )
+    if token_verifier is None:
+        logger.warning(
+            "AELIOS_SPARK_START_SECRET is not set: anyone who can reach /start can "
+            "start voice sessions billed to your API keys. Set it before exposing "
+            "this server beyond localhost (see docs/configuration.md)."
+        )
+
     app = FastAPI(lifespan=lifespan)
+    # Running session tasks: asyncio keeps only weak references to tasks.
+    app.state.session_tasks = set()
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=ALLOWED_ORIGINS,
+        allow_origins=allowed_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        # Browsers hide non-safelisted response headers from cross-origin
+        # JavaScript; the widget needs Retry-After to pace its retries.
+        expose_headers=["Retry-After"],
     )
 
     @app.post("/start")
@@ -124,8 +173,6 @@ def create_server_app() -> FastAPI:
 
             {
                 "createDailyRoom": true,
-                "dailyRoomProperties": { "start_video_off": true },
-                "dailyMeetingTokenProperties": { "is_owner": true, "user_name": "Bot" },
                 "body": {
                     "session_uuid": "<uuid generated by widget>",
                     "tools": [ ... widget-supplied tool schemas ... ],
@@ -133,67 +180,90 @@ def create_server_app() -> FastAPI:
                     "mode": "action"
                 }
             }
+
+        Headers: ``Authorization: Bearer <start token>`` when
+        ``AELIOS_SPARK_START_SECRET`` is set.
+
+        Room and meeting-token settings are decided here, not by the
+        caller: ``dailyRoomProperties`` / ``dailyMeetingTokenProperties`` in
+        the body are ignored, because they are applied with the operator's
+        Daily key (room lifetime, recording, owner rights).
         """
-        global _bot_task
+        session_tasks: set[asyncio.Task] = app.state.session_tasks
 
+        origin = request.headers.get("origin")
+        if not is_origin_allowed(origin, allowed_origins):
+            logger.warning(f"/start refused: origin {origin!r} is not allowed")
+            return JSONResponse(content={"error": "origin not allowed"}, status_code=403)
+
+        client_ip = request.client.host if request.client else "unknown"
+        if token_verifier is not None:
+            scheme, token = get_authorization_scheme_param(request.headers.get("authorization"))
+            token = token.strip() if scheme.lower() == "bearer" else ""
+            reason = token_verifier.verify(token) if token else "missing"
+            if reason is not None:
+                logger.warning(f"/start refused: start token {reason} ({client_ip})")
+                return JSONResponse(
+                    content={"error": "invalid or missing start token"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+
+        # Taken before the first ``await``, so parallel requests see each
+        # other in both caps. Released when the session ends, or right away
+        # (uncounting the start) if it fails to begin.
+        refusal = limiter.acquire(client_ip)
+        if refusal is not None:
+            logger.warning(f"/start refused: {refusal.cap} session cap reached ({client_ip})")
+            return JSONResponse(
+                content={"error": "too many sessions, try again later"},
+                status_code=429,
+                headers={"Retry-After": str(refusal.retry_after)},
+            )
+        bot_task = None
         try:
-            request_data = await request.json()
-            logger.debug(f"Received request: {request_data}")
-        except Exception as e:
-            logger.error(f"Failed to parse request body: {e}")
-            request_data = {}
+            try:
+                request_data = await request.json()
+                logger.debug(f"Received request: {request_data}")
+            except Exception as e:
+                logger.error(f"Failed to parse request body: {e}")
+                request_data = {}
 
-        create_daily_room = request_data.get("createDailyRoom", False)
-        body = request_data.get("body", {})
-        daily_room_properties_dict = request_data.get("dailyRoomProperties", None)
-        daily_token_properties_dict = request_data.get("dailyMeetingTokenProperties", None)
+            create_daily_room = request_data.get("createDailyRoom", False)
+            body = request_data.get("body", {})
 
-        # Mint a session_uuid if the widget didn't supply one.
-        body.setdefault("session_uuid", str(uuid.uuid4()))
+            # Mint a session_uuid if the widget didn't supply one.
+            body.setdefault("session_uuid", str(uuid.uuid4()))
 
-        try:
             result = None
             runner_args = None
 
             if create_daily_room or os.getenv("DAILY_SAMPLE_ROOM_URL"):
                 from pipecat.runner.daily import configure
-                from pipecat.transports.daily.utils import (
-                    DailyMeetingTokenProperties,
-                    DailyRoomProperties,
-                )
 
-                room_properties = None
-                if daily_room_properties_dict:
-                    try:
-                        room_properties = DailyRoomProperties(**daily_room_properties_dict)
-                    except Exception as e:
-                        logger.error(f"Failed to parse dailyRoomProperties: {e}")
-
-                token_properties = None
-                if daily_token_properties_dict:
-                    try:
-                        token_properties = DailyMeetingTokenProperties(**daily_token_properties_dict)
-                    except Exception as e:
-                        logger.error(f"Failed to parse dailyMeetingTokenProperties: {e}")
-
+                lifetime_hours = (
+                    MAXIMUM_SESSION_DURATION_MINUTES + DAILY_ROOM_GRACE_MINUTES
+                ) / 60
                 async with aiohttp.ClientSession() as session:
-                    room_url, token = await configure(
+                    room_url, bot_token = await configure(
                         session,
-                        room_properties=room_properties,
-                        token_properties=token_properties,
+                        room_exp_duration=lifetime_hours,
+                        token_exp_duration=lifetime_hours,
+                    )
+                    visitor_token = await _mint_visitor_token(
+                        session, room_url, lifetime_hours * 3600
                     )
 
-                runner_args = DailyRunnerArguments(room_url=room_url, token=token, body=body)
+                runner_args = DailyRunnerArguments(room_url=room_url, token=bot_token, body=body)
                 result = {
                     "dailyRoom": room_url,
-                    "dailyToken": token,
+                    "dailyToken": visitor_token,
                     "sessionId": body["session_uuid"],
                 }
             else:
                 runner_args = RunnerArguments(body=body)
 
             async def run_and_cleanup():
-                global _bot_task
                 try:
                     bot_module = _get_bot_module()
                     await asyncio.wait_for(
@@ -206,17 +276,25 @@ def create_server_app() -> FastAPI:
                     )
                 except Exception as e:
                     logger.error(f"Bot error: {e}")
-                finally:
-                    _bot_task = None
 
             logger.info("Starting bot in-process")
-            _bot_task = asyncio.create_task(run_and_cleanup())
+            bot_task = asyncio.create_task(run_and_cleanup())
+            session_tasks.add(bot_task)
+
+            def on_session_done(task: asyncio.Task) -> None:
+                session_tasks.discard(task)
+                limiter.release(client_ip)
+
+            bot_task.add_done_callback(on_session_done)
 
             return result
 
         except Exception as e:
             logger.error(f"Error starting call: {e}")
             return JSONResponse(content={"error": str(e)}, status_code=500)
+        finally:
+            if bot_task is None:  # failed or cancelled before the session began
+                limiter.release(client_ip, failed=True)
 
     return app
 
@@ -232,7 +310,7 @@ def main():
     print()
     print("🎙️  AeliosSpark agent server ready!")
     print(f"   → POST http://{args.host}:{args.port}/start to begin a session")
-    print(f"   → Allowed origins: {', '.join(ALLOWED_ORIGINS)}")
+    print(f"   → Allowed origins: {', '.join(_allowed_origins())}")
     print()
 
     app = create_server_app()
