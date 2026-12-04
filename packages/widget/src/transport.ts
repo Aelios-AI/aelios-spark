@@ -147,7 +147,21 @@ export class InAppTransport implements IInAppTransport {
         private readonly voiceAgentUrl: string,
         private readonly registry: ToolRegistry,
         private readonly events: TransportEvents,
+        private readonly startToken?: () => string | Promise<string>,
     ) {}
+
+    /**
+     * Headers for one ``/start`` attempt. A start token is single-use, so
+     * the host's provider is asked for a fresh one on every attempt rather
+     * than once per connect.
+     */
+    private async startHeaders(): Promise<Record<string, string>> {
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (this.startToken) {
+            headers.Authorization = `Bearer ${await this.startToken()}`;
+        }
+        return headers;
+    }
 
     isConnected(): boolean {
         return this.client !== null;
@@ -449,7 +463,7 @@ export class InAppTransport implements IInAppTransport {
                 try {
                     const response = await fetch(this.voiceAgentUrl, {
                         method: "POST",
-                        headers: { "Content-Type": "application/json" },
+                        headers: await this.startHeaders(),
                         body: JSON.stringify({
                             createDailyRoom: true,
                             body: {

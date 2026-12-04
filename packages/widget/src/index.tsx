@@ -174,7 +174,8 @@ function mount(opts: AeliosSparkMountOptions = {}): void {
 
     const transportFactory: TransportFactory = mockMode
         ? (registry, events) => new MockInAppTransport(registry, events)
-        : (registry, events) => new InAppTransport(agentUrl, registry, events);
+        : (registry, events) =>
+              new InAppTransport(agentUrl, registry, events, effectiveConfig.startToken);
 
     let setOpenFn: (open: boolean) => void = () => {};
     const root = createRoot(reactRoot);
