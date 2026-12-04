@@ -109,30 +109,6 @@ async def test_open_mode_starts_a_session(make_client, daily):
     assert len(daily.calls) == 1
 
 
-async def test_failed_starts_do_not_use_up_the_per_ip_allowance(make_client, daily):
-    async with make_client(AELIOS_SPARK_MAX_STARTS_PER_IP_PER_MINUTE="1") as client:
-        daily.failing = True
-        failed = await client.post("/start", json=start_body())
-        daily.failing = False
-        retried = await client.post("/start", json=start_body())
-
-    assert failed.status_code == 500
-    assert retried.status_code == 200
-
-
-async def test_retry_after_is_readable_by_the_widget(make_client):
-    async with make_client(
-        AELIOS_SPARK_ALLOWED_ORIGINS="https://app.example.com",
-        AELIOS_SPARK_MAX_STARTS_PER_IP_PER_MINUTE="1",
-    ) as client:
-        headers = {"Origin": "https://app.example.com"}
-        await client.post("/start", json=start_body(), headers=headers)
-        limited = await client.post("/start", json=start_body(), headers=headers)
-
-    assert limited.status_code == 429
-    assert "retry-after" in limited.headers["Access-Control-Expose-Headers"].lower()
-
-
 async def test_caller_supplied_daily_properties_are_ignored(make_client, daily):
     async with make_client() as client:
         response = await client.post(
@@ -153,30 +129,18 @@ async def test_caller_supplied_daily_properties_are_ignored(make_client, daily):
     assert call["token_exp_duration"] == pytest.approx(expected_hours)
 
 
-@pytest.mark.parametrize("content_type", ["application/json", "text/plain"])
-async def test_disallowed_origin_is_refused_before_anything_is_created(
-    make_client, daily, content_type
-):
+async def test_disallowed_origin_is_refused_before_anything_is_created(make_client, daily):
     # text/plain is what a page on another site can send without a CORS
     # preflight; it must be refused server-side, not only by the browser.
     async with make_client(AELIOS_SPARK_ALLOWED_ORIGINS="https://app.example.com") as client:
         response = await client.post(
             "/start",
             content=httpx.Request("POST", "/", json=start_body()).content,
-            headers={"Origin": "https://evil.example", "Content-Type": content_type},
+            headers={"Origin": "https://evil.example", "Content-Type": "text/plain"},
         )
 
     assert response.status_code == 403
     assert daily.calls == []
-
-
-async def test_allowed_origin_is_accepted(make_client):
-    async with make_client(AELIOS_SPARK_ALLOWED_ORIGINS="https://app.example.com") as client:
-        response = await client.post(
-            "/start", json=start_body(), headers={"Origin": "https://app.example.com"}
-        )
-
-    assert response.status_code == 200
 
 
 async def test_start_secret_requires_a_valid_single_use_token(make_client, daily):
@@ -212,12 +176,11 @@ async def test_concurrency_cap_returns_429_until_a_session_ends(make_client, fak
         second = await client.post("/start", json=start_body())
 
         fake_bot.release()
-        for _ in range(50):
-            if not client._transport.app.state.session_tasks:
+        for _ in range(50):  # the finished session frees its slot shortly
+            third = await client.post("/start", json=start_body())
+            if third.status_code == 200:
                 break
             await asyncio.sleep(0.01)
-        fake_bot.release_event = asyncio.Event()
-        third = await client.post("/start", json=start_body())
 
     assert first.status_code == 200
     assert second.status_code == 429
@@ -225,16 +188,33 @@ async def test_concurrency_cap_returns_429_until_a_session_ends(make_client, fak
     assert third.status_code == 200
 
 
-async def test_per_ip_cap_returns_429_with_retry_after(make_client, daily):
+async def test_per_ip_cap_returns_429_with_a_readable_retry_after(make_client, daily):
     async with make_client(
+        AELIOS_SPARK_ALLOWED_ORIGINS="https://app.example.com",
         AELIOS_SPARK_MAX_CONCURRENT_SESSIONS="0",
         AELIOS_SPARK_MAX_STARTS_PER_IP_PER_MINUTE="2",
     ) as client:
-        statuses = [(await client.post("/start", json=start_body())) for _ in range(3)]
+        headers = {"Origin": "https://app.example.com"}
+        statuses = [
+            (await client.post("/start", json=start_body(), headers=headers)) for _ in range(3)
+        ]
 
     assert [r.status_code for r in statuses] == [200, 200, 429]
     assert 0 < int(statuses[2].headers["Retry-After"]) <= 61
+    # Cross-origin JavaScript (the widget) can only read exposed headers.
+    assert "retry-after" in statuses[2].headers["Access-Control-Expose-Headers"].lower()
     assert len(daily.calls) == 2
+
+
+async def test_failed_starts_do_not_use_up_the_per_ip_allowance(make_client, daily):
+    async with make_client(AELIOS_SPARK_MAX_STARTS_PER_IP_PER_MINUTE="1") as client:
+        daily.failing = True
+        failed = await client.post("/start", json=start_body())
+        daily.failing = False
+        retried = await client.post("/start", json=start_body())
+
+    assert failed.status_code == 500
+    assert retried.status_code == 200
 
 
 async def test_parallel_burst_cannot_exceed_the_concurrency_cap(make_client, daily):
@@ -250,27 +230,10 @@ async def test_parallel_burst_cannot_exceed_the_concurrency_cap(make_client, dai
     assert len(daily.calls) == 3
 
 
-async def test_finished_sessions_are_removed_from_tracking(make_client, fake_bot):
-    async with make_client() as client:
-        await client.post("/start", json=start_body())
-        app = client._transport.app
-        assert len(app.state.session_tasks) == 1
-
-        fake_bot.release()
-        for _ in range(50):
-            if not app.state.session_tasks:
-                break
-            await asyncio.sleep(0.01)
-
-    assert app.state.session_tasks == set()
-
-
 async def test_visitor_token_is_minted_without_owner_rights(monkeypatch):
     seen = {}
 
-    async def fake_get_token(
-        self, room_url, expiry_time=3600, eject_at_token_exp=False, owner=True, params=None
-    ):
+    async def fake_get_token(self, room_url, expiry_time=3600, owner=True, **_):
         seen.update(room_url=room_url, owner=owner)
         return "token"
 

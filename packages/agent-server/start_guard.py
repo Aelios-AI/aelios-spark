@@ -1,26 +1,8 @@
-"""Access control for the agent server's ``/start`` endpoint.
-
-Every accepted ``/start`` creates a Daily room and runs a voice session
-billed to the operator's OpenAI, Daily, Deepgram and Cartesia keys, so the
-endpoint needs more than CORS. CORS only decides whether a *browser* lets
-page JavaScript read the response: any non-browser client can call
-``/start`` directly, and a browser on any origin can still send a "simple"
-``text/plain`` POST without a preflight. This module holds the three
-checks ``server.py`` applies before spending anything:
-
-- ``is_origin_allowed`` refuses browser requests from origins outside
-  ``AELIOS_SPARK_ALLOWED_ORIGINS`` on the server side, not only in CORS
-  headers.
-- ``StartTokenVerifier`` checks short-lived, single-use start tokens that
-  the host application's backend mints with a secret shared with this
-  server (``mint_start_token``). Only a backend that knows the secret can
-  mint them, so they work as authentication even though the widget runs in
-  an untrusted browser.
-- ``SessionLimiter`` caps concurrent sessions and accepted starts per
-  client IP, which bounds the damage of a leaked token or an open
-  deployment.
-
-Everything here is pure and clock-injectable so it can be unit-tested
+"""Access control for the agent server's ``/start`` endpoint: origin check,
+signed single-use start tokens, and session caps. CORS alone does not stop
+a request from being processed, and every accepted ``/start`` runs on the
+operator's API keys. See "Securing the agent server" in
+docs/configuration.md. Pure and clock-injectable, so it is unit-tested
 without a server.
 """
 
@@ -31,6 +13,7 @@ import hmac
 import secrets
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import Optional
 
 TOKEN_VERSION = "v1"
@@ -41,9 +24,10 @@ TOKEN_VERSION = "v1"
 # with a larger TTL gets its tokens rejected instead of silently honoured.
 MAX_TOKEN_TTL_SECONDS = 15 * 60
 
-DEFAULT_TOKEN_TTL_SECONDS = 60
+# Suggested wait when every session slot is taken; sessions last minutes.
+CONCURRENT_RETRY_AFTER_SECONDS = 30
 
-# Once this many client IPs are tracked, record_start sweeps out the ones
+# Once this many client IPs are tracked, acquire() sweeps out the ones
 # whose window has fully elapsed, so visitors who never return do not
 # accumulate.
 _SWEEP_THRESHOLD = 1024
@@ -53,11 +37,7 @@ def _sign(secret: str, payload: str) -> str:
     return hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def mint_start_token(
-    secret: str,
-    ttl_seconds: int = DEFAULT_TOKEN_TTL_SECONDS,
-    now: Optional[float] = None,
-) -> str:
+def mint_start_token(secret: str, ttl_seconds: int = 60, now: Optional[float] = None) -> str:
     """Mint a start token for one ``/start`` call.
 
     Meant for the host application's backend, which hands the token to the
@@ -117,26 +97,29 @@ class StartTokenVerifier:
         if expiry - current > MAX_TOKEN_TTL_SECONDS:
             return "expiry too far in the future"
 
-        self._forget_expired(current)
+        self._used_nonces = {n: exp for n, exp in self._used_nonces.items() if exp > current}
         if nonce in self._used_nonces:
             return "already used"
         self._used_nonces[nonce] = expiry
         return None
 
-    def _forget_expired(self, now: float) -> None:
-        expired = [n for n, exp in self._used_nonces.items() if exp <= now]
-        for nonce in expired:
-            del self._used_nonces[nonce]
+
+@dataclass(frozen=True)
+class Refusal:
+    """Why ``SessionLimiter.acquire`` turned a start away."""
+
+    cap: str  # "concurrent" or "per_ip"
+    retry_after: int
 
 
 class SessionLimiter:
     """Caps on how many voice sessions the server will run.
 
-    ``max_concurrent`` bounds simultaneous sessions (each holds a Daily room
-    and a live pipeline); ``max_starts_per_ip`` bounds accepted starts per
-    client IP within ``window_seconds``. A value of 0 disables that cap.
-    Only *accepted* starts count toward the per-IP window, so a widget
-    retrying against a full server does not lock its own visitor out.
+    ``max_concurrent`` bounds sessions holding a slot (from ``acquire`` until
+    ``release``); ``max_starts_per_ip`` bounds starts per client IP within
+    ``window_seconds``. A value of 0 disables that cap. A start released
+    with ``failed=True`` is taken back out of its IP's window, so retries
+    against a full server or a Daily outage don't lock a visitor out.
     """
 
     def __init__(
@@ -148,49 +131,33 @@ class SessionLimiter:
         self.max_concurrent = max_concurrent
         self.max_starts_per_ip = max_starts_per_ip
         self.window_seconds = window_seconds
+        self.active = 0
         self._starts: dict[str, deque[float]] = {}
 
-    def check(
-        self, client_ip: str, active_sessions: int, now: Optional[float] = None
-    ) -> Optional[str]:
-        """Return ``None`` if a new session may start, or the name of the cap
-        that blocks it (``"concurrent"`` or ``"per_ip"``)."""
+    def acquire(self, client_ip: str, now: Optional[float] = None) -> Optional[Refusal]:
+        """Take a session slot and count the start against ``client_ip``,
+        or return why not. Every successful call needs one ``release``."""
         current = time.monotonic() if now is None else now
-        if self.max_concurrent > 0 and active_sessions >= self.max_concurrent:
-            return "concurrent"
+        if self.max_concurrent > 0 and self.active >= self.max_concurrent:
+            return Refusal("concurrent", CONCURRENT_RETRY_AFTER_SECONDS)
         if self.max_starts_per_ip > 0:
+            if len(self._starts) >= _SWEEP_THRESHOLD:
+                for ip in list(self._starts):
+                    self._recent_starts(ip, current)
             starts = self._recent_starts(client_ip, current)
             if len(starts) >= self.max_starts_per_ip:
-                return "per_ip"
+                return Refusal("per_ip", int(starts[0] + self.window_seconds - current) + 1)
+            starts.append(current)
+            self._starts[client_ip] = starts
+        self.active += 1
         return None
 
-    def record_start(self, client_ip: str, now: Optional[float] = None) -> float:
-        """Count a start against ``client_ip``'s window. Returns its
-        timestamp, for ``forget_start`` if the start then fails."""
-        current = time.monotonic() if now is None else now
-        if self.max_starts_per_ip <= 0:
-            return current
-        if len(self._starts) >= _SWEEP_THRESHOLD:
-            self._sweep(current)
-        starts = self._recent_starts(client_ip, current)
-        starts.append(current)
-        self._starts[client_ip] = starts
-        return current
-
-    def forget_start(self, client_ip: str, started_at: float) -> None:
-        """Take back a recorded start that did not produce a session, so a
-        backend outage does not use up the visitor's allowance."""
+    def release(self, client_ip: str, failed: bool = False) -> None:
+        """Give the slot back; ``failed`` also uncounts the start."""
+        self.active -= 1
         starts = self._starts.get(client_ip)
-        if starts and started_at in starts:
-            starts.remove(started_at)
-
-    def retry_after_seconds(self, client_ip: str, now: Optional[float] = None) -> int:
-        """Seconds until the oldest start in this IP's window ages out."""
-        current = time.monotonic() if now is None else now
-        starts = self._recent_starts(client_ip, current)
-        if not starts:
-            return 1
-        return max(1, int(starts[0] + self.window_seconds - current) + 1)
+        if failed and starts:
+            starts.pop()
 
     def _recent_starts(self, client_ip: str, now: float) -> deque[float]:
         starts = self._starts.get(client_ip, deque())
@@ -201,28 +168,9 @@ class SessionLimiter:
             self._starts.pop(client_ip, None)
         return starts
 
-    def _sweep(self, now: float) -> None:
-        for client_ip in list(self._starts):
-            self._recent_starts(client_ip, now)
-
 
 def is_origin_allowed(origin: Optional[str], allowed_origins: list[str]) -> bool:
-    """Server-side counterpart of the CORS allowlist.
-
-    Requests without an ``Origin`` header come from non-browser clients or
-    same-origin navigations; the start token (when configured) is what
-    authenticates those. ``"*"`` in the list keeps the open dev default.
-    """
-    if origin is None or "*" in allowed_origins:
-        return True
-    return origin in allowed_origins
-
-
-def bearer_token(authorization_header: Optional[str]) -> Optional[str]:
-    """Extract the token from an ``Authorization: Bearer <token>`` header."""
-    if not authorization_header:
-        return None
-    scheme, _, value = authorization_header.partition(" ")
-    if scheme.lower() != "bearer" or not value.strip():
-        return None
-    return value.strip()
+    """Server-side counterpart of the CORS allowlist. Requests without an
+    ``Origin`` header come from non-browser clients; the start token is what
+    authenticates those."""
+    return origin is None or "*" in allowed_origins or origin in allowed_origins

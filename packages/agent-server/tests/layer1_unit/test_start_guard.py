@@ -5,11 +5,12 @@ from __future__ import annotations
 import pytest
 
 from start_guard import (
+    CONCURRENT_RETRY_AFTER_SECONDS,
     MAX_TOKEN_TTL_SECONDS,
+    Refusal,
     SessionLimiter,
     StartTokenVerifier,
     _sign,
-    bearer_token,
     is_origin_allowed,
     mint_start_token,
 )
@@ -66,10 +67,8 @@ def test_malformed_tokens_are_rejected(token):
 def test_used_nonces_are_forgotten_after_expiry():
     verifier = StartTokenVerifier(SECRET)
     for i in range(5):
-        assert (
-            verifier.verify(mint_start_token(SECRET, ttl_seconds=30, now=NOW + i), now=NOW + i)
-            is None
-        )
+        token = mint_start_token(SECRET, ttl_seconds=30, now=NOW + i)
+        assert verifier.verify(token, now=NOW + i) is None
 
     verifier.verify(mint_start_token(SECRET, ttl_seconds=30, now=NOW + 100), now=NOW + 100)
 
@@ -85,46 +84,50 @@ def test_mint_rejects_empty_secret_and_out_of_range_ttl():
         mint_start_token(SECRET, ttl_seconds=MAX_TOKEN_TTL_SECONDS + 1)
 
 
-def test_concurrency_cap_counts_active_sessions():
+def test_concurrency_cap_holds_until_a_slot_is_released():
     limiter = SessionLimiter(max_concurrent=2, max_starts_per_ip=0)
 
-    assert limiter.check("1.1.1.1", active_sessions=1, now=0) is None
-    assert limiter.check("1.1.1.1", active_sessions=2, now=0) == "concurrent"
+    assert limiter.acquire("1.1.1.1", now=0) is None
+    assert limiter.acquire("2.2.2.2", now=0) is None
+    assert limiter.acquire("3.3.3.3", now=0) == Refusal(
+        "concurrent", CONCURRENT_RETRY_AFTER_SECONDS
+    )
+    limiter.release("1.1.1.1")
+    assert limiter.acquire("3.3.3.3", now=0) is None
 
 
-def test_per_ip_cap_counts_only_recorded_starts_within_the_window():
+def test_per_ip_cap_counts_starts_within_the_window():
     limiter = SessionLimiter(max_concurrent=0, max_starts_per_ip=2, window_seconds=60)
-    limiter.record_start("1.1.1.1", now=0)
-    limiter.record_start("1.1.1.1", now=10)
+    limiter.acquire("1.1.1.1", now=0)
+    limiter.acquire("1.1.1.1", now=10)
 
-    assert limiter.check("1.1.1.1", active_sessions=0, now=20) == "per_ip"
-    assert limiter.check("2.2.2.2", active_sessions=0, now=20) is None
-    assert limiter.retry_after_seconds("1.1.1.1", now=20) == 41
-    assert limiter.check("1.1.1.1", active_sessions=0, now=61) is None
+    assert limiter.acquire("1.1.1.1", now=20) == Refusal("per_ip", 41)
+    assert limiter.acquire("2.2.2.2", now=20) is None
+    assert limiter.acquire("1.1.1.1", now=61) is None
 
 
-def test_forgotten_start_frees_its_place_in_the_window():
+def test_failed_start_is_uncounted_but_finished_session_is_not():
     limiter = SessionLimiter(max_concurrent=0, max_starts_per_ip=1, window_seconds=60)
-    started_at = limiter.record_start("1.1.1.1", now=0)
-    limiter.forget_start("1.1.1.1", started_at)
+    limiter.acquire("1.1.1.1", now=0)
+    limiter.release("1.1.1.1", failed=True)
+    assert limiter.acquire("1.1.1.1", now=1) is None
 
-    assert limiter.check("1.1.1.1", active_sessions=0, now=1) is None
+    limiter.release("1.1.1.1")
+    assert limiter.acquire("1.1.1.1", now=2) is not None
 
 
 def test_zero_disables_both_caps():
     limiter = SessionLimiter(max_concurrent=0, max_starts_per_ip=0)
-    for t in range(100):
-        limiter.record_start("1.1.1.1", now=t)
 
-    assert limiter.check("1.1.1.1", active_sessions=1000, now=100) is None
+    assert all(limiter.acquire("1.1.1.1", now=t) is None for t in range(100))
 
 
 def test_idle_ips_are_swept_from_memory():
     limiter = SessionLimiter(max_concurrent=0, max_starts_per_ip=5, window_seconds=60)
     for i in range(1100):
-        limiter.record_start(f"10.0.{i // 256}.{i % 256}", now=0)
+        limiter.acquire(f"10.0.{i // 256}.{i % 256}", now=0)
 
-    limiter.record_start("192.0.2.1", now=1000)
+    limiter.acquire("192.0.2.1", now=1000)
 
     assert list(limiter._starts) == ["192.0.2.1"]
 
@@ -140,17 +143,3 @@ def test_idle_ips_are_swept_from_memory():
 )
 def test_origin_check(origin, allowed, expected):
     assert is_origin_allowed(origin, allowed) is expected
-
-
-@pytest.mark.parametrize(
-    ("header", "expected"),
-    [
-        ("Bearer abc.def", "abc.def"),
-        ("bearer  abc ", "abc"),
-        ("Basic abc", None),
-        ("Bearer ", None),
-        (None, None),
-    ],
-)
-def test_bearer_token_parsing(header, expected):
-    assert bearer_token(header) == expected

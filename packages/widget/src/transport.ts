@@ -443,11 +443,10 @@ export class InAppTransport implements IInAppTransport {
         // (cold start) and respond with a transient error meaning "not
         // ready yet, try again shortly". We poll for up to 5 minutes,
         // with a 10s per-request timeout and a 2s pause between attempts.
-        // Network errors and non-OK responses are retried (a 429 after
-        // its Retry-After) — for a public-facing widget the user's
-        // network is as often the culprit as the backend. Exceptions:
-        // 401/403 (start token or origin refused) and a failing
-        // startToken() provider stop at once. After 5 minutes we surface a hard
+        // Errors are retried (a 429 after its Retry-After) — for a
+        // public-facing widget the user's network is as often the
+        // culprit as the backend — except 401/403 and startToken()
+        // failures, which stop at once. After 5 minutes we surface a hard
         // connection error and stop. Note: this polling is ONLY for the
         // voice-agent /start; the upstream /in-app/widget/session
         // call is one-shot — if that fails it's a config/auth error,

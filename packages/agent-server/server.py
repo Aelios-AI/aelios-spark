@@ -29,15 +29,11 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security.utils import get_authorization_scheme_param
 from loguru import logger
 from pipecat.runner.types import DailyRunnerArguments, RunnerArguments
 
-from start_guard import (
-    SessionLimiter,
-    StartTokenVerifier,
-    bearer_token,
-    is_origin_allowed,
-)
+from start_guard import SessionLimiter, StartTokenVerifier, is_origin_allowed
 
 _bot_module = None
 
@@ -96,11 +92,7 @@ DAILY_ROOM_GRACE_MINUTES = 10
 
 
 def _allowed_origins() -> list[str]:
-    """Comma-separated list of origins (e.g. ``https://app.example.com``),
-    or ``*`` for open dev mode. Default is ``*`` so localhost just works;
-    set this explicitly in production. Enforced by CORS for browsers *and*
-    checked server-side in ``/start``, because CORS alone does not stop a
-    request from being processed."""
+    """Comma-separated allowlist; ``*`` (the default) is open dev mode."""
     return [
         o.strip()
         for o in os.getenv("AELIOS_SPARK_ALLOWED_ORIGINS", "*").split(",")
@@ -117,9 +109,6 @@ def _int_env(name: str, default: int) -> int:
     except ValueError:
         logger.warning(f"{name}={raw!r} is not an integer; using default {default}")
         return default
-
-
-ALLOWED_ORIGINS = _allowed_origins()
 
 
 async def _mint_visitor_token(
@@ -162,12 +151,8 @@ def create_server_app() -> FastAPI:
         )
 
     app = FastAPI(lifespan=lifespan)
-    # Running session tasks. Holding them here keeps a strong reference for
-    # asyncio (which only keeps weak ones) and gives the concurrency cap its
-    # count. ``pending_starts`` covers requests still creating their Daily
-    # room, so a burst of parallel requests cannot all pass the cap.
+    # Running session tasks: asyncio keeps only weak references to tasks.
     app.state.session_tasks = set()
-    app.state.pending_starts = 0
 
     app.add_middleware(
         CORSMiddleware,
@@ -212,22 +197,10 @@ def create_server_app() -> FastAPI:
             return JSONResponse(content={"error": "origin not allowed"}, status_code=403)
 
         client_ip = request.client.host if request.client else "unknown"
-        active = len(session_tasks) + app.state.pending_starts
-        blocked_by = limiter.check(client_ip, active)
-        if blocked_by is not None:
-            retry_after = (
-                limiter.retry_after_seconds(client_ip) if blocked_by == "per_ip" else 30
-            )
-            logger.warning(f"/start refused: {blocked_by} session cap reached ({client_ip})")
-            return JSONResponse(
-                content={"error": "too many sessions, try again later"},
-                status_code=429,
-                headers={"Retry-After": str(retry_after)},
-            )
-
         if token_verifier is not None:
-            token = bearer_token(request.headers.get("authorization"))
-            reason = "missing" if token is None else token_verifier.verify(token)
+            scheme, token = get_authorization_scheme_param(request.headers.get("authorization"))
+            token = token.strip() if scheme.lower() == "bearer" else ""
+            reason = token_verifier.verify(token) if token else "missing"
             if reason is not None:
                 logger.warning(f"/start refused: start token {reason} ({client_ip})")
                 return JSONResponse(
@@ -236,11 +209,18 @@ def create_server_app() -> FastAPI:
                     headers={"WWW-Authenticate": "Bearer"},
                 )
 
-        # Reserve the slot before the first ``await`` so parallel requests
-        # see each other in both caps. A start that then fails is taken
-        # back out of the per-IP window below.
-        started_at = limiter.record_start(client_ip)
-        app.state.pending_starts += 1
+        # Taken before the first ``await``, so parallel requests see each
+        # other in both caps. Released when the session ends, or right away
+        # (uncounting the start) if it fails to begin.
+        refusal = limiter.acquire(client_ip)
+        if refusal is not None:
+            logger.warning(f"/start refused: {refusal.cap} session cap reached ({client_ip})")
+            return JSONResponse(
+                content={"error": "too many sessions, try again later"},
+                status_code=429,
+                headers={"Retry-After": str(refusal.retry_after)},
+            )
+        bot_task = None
         try:
             try:
                 request_data = await request.json()
@@ -251,14 +231,6 @@ def create_server_app() -> FastAPI:
 
             create_daily_room = request_data.get("createDailyRoom", False)
             body = request_data.get("body", {})
-            if (
-                "dailyRoomProperties" in request_data
-                or "dailyMeetingTokenProperties" in request_data
-            ):
-                logger.info(
-                    "/start: ignoring caller-supplied Daily room/token properties; "
-                    "the server sets them"
-                )
 
             # Mint a session_uuid if the widget didn't supply one.
             body.setdefault("session_uuid", str(uuid.uuid4()))
@@ -308,16 +280,21 @@ def create_server_app() -> FastAPI:
             logger.info("Starting bot in-process")
             bot_task = asyncio.create_task(run_and_cleanup())
             session_tasks.add(bot_task)
-            bot_task.add_done_callback(session_tasks.discard)
+
+            def on_session_done(task: asyncio.Task) -> None:
+                session_tasks.discard(task)
+                limiter.release(client_ip)
+
+            bot_task.add_done_callback(on_session_done)
 
             return result
 
         except Exception as e:
             logger.error(f"Error starting call: {e}")
-            limiter.forget_start(client_ip, started_at)
             return JSONResponse(content={"error": str(e)}, status_code=500)
         finally:
-            app.state.pending_starts -= 1
+            if bot_task is None:  # failed or cancelled before the session began
+                limiter.release(client_ip, failed=True)
 
     return app
 
@@ -333,11 +310,7 @@ def main():
     print()
     print("🎙️  AeliosSpark agent server ready!")
     print(f"   → POST http://{args.host}:{args.port}/start to begin a session")
-    print(f"   → Allowed origins: {', '.join(ALLOWED_ORIGINS)}")
-    if os.getenv("AELIOS_SPARK_START_SECRET", "").strip():
-        print("   → Start tokens: required")
-    else:
-        print("   → Start tokens: NOT required (open mode, set AELIOS_SPARK_START_SECRET)")
+    print(f"   → Allowed origins: {', '.join(_allowed_origins())}")
     print()
 
     app = create_server_app()
